@@ -3,21 +3,28 @@
 An MCP server (C#/.NET) that exposes SenseTime **SenseNova** image models through tools:
 
 - `generate-image` — text-to-image generation.
-- `edit-image` — edit an existing image (URL or base64 data URI) from a text instruction.
+- `edit-image` — edit or combine one or more existing images (URL or base64 data URI) from a text instruction.
+- `generation-result` — wait for and retrieve an image that `generate-image` or `edit-image` reported as still running.
 
-Both tools accept a `fastMode` parameter: when `true` the faster **SenseNova U1.5 Fast**
-(`sensenova-u1.5-fast`) model is used; by default the higher-quality **SenseNova U1.5 Lite**
-(`sensenova-u1.5-lite`) model is used. Results are returned as temporary image URLs valid for
-24 hours.
+Both image tools take a `model` parameter: `sensenova-u1.5-lite` (higher quality, default) or
+`sensenova-u1.5-fast` (faster). Results are returned inline as MCP image content (up to 5 MB per
+image), optionally saved to a file or folder of your choice, and include the temporary image URL
+when the API returns one (URLs are valid for 24 hours).
+
+If the API does not finish within about 20 seconds, the call returns a job id instead of blocking.
+Call `generation-result` with that id (repeatedly, if needed) to get the finished image; the job
+keeps running in the background for up to 15 minutes and finished jobs are kept for 1 hour.
 
 ## Requirements
 
-- [.NET SDK 11](https://dotnet.microsoft.com/download) (the project targets `net11.0`).
+- [.NET SDK 10](https://dotnet.microsoft.com/download) (the project targets `net10.0`).
 - A [SenseNova API key](https://platform.sensenova.cn/) provided via the
   `SENSENOVA_IMAGE_MCP_KEY` environment variable.
 
-Optionally set `SENSENOVA_IMAGE_MCP_BASE_URL` to override the API base URL
-(defaults to `https://token.sensenova.cn/v1`).
+Optional environment variables:
+
+- `SENSENOVA_IMAGE_MCP_BASE_URL` — override the API base URL (defaults to `https://token.sensenova.cn/v1`).
+- `SENSENOVA_IMAGE_MCP_WAIT_SECONDS` — how long a call waits before returning a job id (defaults to 20, from 0 to 600).
 
 ## Example configuration
 
@@ -40,29 +47,45 @@ Optionally set `SENSENOVA_IMAGE_MCP_BASE_URL` to override the API base URL
 
 ### generate-image
 
-Generates an image from a text description.
+Generates images from a text description.
 
-| Parameter      | Type   | Default      | Notes |
-|----------------|--------|--------------|-------|
-| `prompt`       | string | (required)   | Detailed text description of the image. |
-| `fastMode`     | bool   | `false`      | Use `sensenova-u1.5-fast` when true, `sensenova-u1.5-lite` otherwise. |
-| `size`         | string | `1024x1024`  | e.g. `1024x1024`, `2752x1536`, `1536x2752`. Sizes are multiples of 32, max ratio 3:1. |
-| `n`            | int    | `1`          | Number of images to generate. |
-| `watermark`    | bool   | `false`      | Whether to add a watermark. |
-| `promptExtend` | bool   | `true`       | Whether to auto-extend/optimize the prompt. |
+| Parameter      | Type   | Default     | Notes |
+|----------------|--------|-------------|-------|
+| `prompt`       | string | (required)  | Detailed text description of the image. |
+| `model`        | string | `sensenova-u1.5-lite` | `sensenova-u1.5-lite` (higher quality) or `sensenova-u1.5-fast` (faster). Aliases `lite` and `fast` are accepted. |
+| `size`         | string | `1024x1024` | `WIDTHxHEIGHT` (e.g. `1024x1024`, `2752x1536`), `2K` or `4K`. Width and height are multiples of 32 between 512 and 4096, max ratio 3:1. |
+| `n`            | int    | `1`         | Number of images to generate, from 1 to 4. |
+| `watermark`    | bool   | `false`     | Whether to add a watermark. |
+| `promptExtend` | bool   | `true`      | Whether to auto-extend/optimize the prompt. |
+| `path`         | string | (none)      | Optional file (e.g. `assets/hero.png`) or folder to save the image(s) to, relative or absolute. With `n > 1` a number is added to the file name. Existing files are never overwritten. |
 
 ### edit-image
 
-Edits an existing image from a text instruction.
+Edits or combines one or more existing images from a text instruction.
 
-| Parameter      | Type   | Default      | Notes |
-|----------------|--------|--------------|-------|
-| `prompt`       | string | (required)   | Instruction describing how to change the image. |
-| `image`        | string | (required)   | The input image: an `https`/`http` URL or a base64 data URI (`data:image/png;base64,...`). |
-| `fastMode`     | bool   | `false`      | Use `sensenova-u1.5-fast` when true, `sensenova-u1.5-lite` otherwise. |
-| `n`            | int    | `1`          | Number of images to produce. |
-| `watermark`    | bool   | `false`      | Whether to add a watermark. |
-| `promptExtend` | bool   | `true`       | Whether to auto-extend/optimize the prompt. |
+| Parameter      | Type     | Default     | Notes |
+|----------------|----------|-------------|-------|
+| `prompt`       | string   | (required)  | Instruction describing how to change the image(s). |
+| `image`        | string   | (none)      | A single input image: an `https`/`http` URL or a base64 data URI (`data:image/png;base64,...`). |
+| `images`       | string[] | (none)      | One or more input images (URLs or data URIs) to edit, combine or draw from. Pass either `image`, `images`, or both; at least one is required. |
+| `model`        | string   | `sensenova-u1.5-lite` | `sensenova-u1.5-lite` or `sensenova-u1.5-fast`. |
+| `size`         | string   | `auto`      | `WIDTHxHEIGHT`, `2K`, `4K` or `auto` (keep the model's default). Same limits as `generate-image`. |
+| `n`            | int      | `1`         | Number of images to produce, from 1 to 4. |
+| `watermark`    | bool     | `false`     | Whether to add a watermark. |
+| `promptExtend` | bool     | `true`      | Whether to auto-extend/optimize the prompt. |
+| `path`         | string   | (none)      | Optional file or folder to save the image(s) to. Existing files are never overwritten. |
+
+### generation-result
+
+Waits for an image that `generate-image` or `edit-image` said is still being made.
+
+| Parameter | Type   | Default    | Notes |
+|-----------|--------|------------|-------|
+| `id`      | string | (required) | The job id returned by `generate-image` or `edit-image`. |
+
+It answers within about 20 seconds; if the job is still running, call it again with the same id
+(do not generate the image again). Jobs run for up to 15 minutes and finished jobs are kept for
+1 hour.
 
 ## Testing the MCP Server
 
