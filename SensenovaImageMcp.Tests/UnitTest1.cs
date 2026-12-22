@@ -1,377 +1,758 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using ModelContextProtocol;
+using ModelContextProtocol.Protocol;
 using SensenovaImageMcp.Tools;
 using Xunit;
 
 namespace SensenovaImageMcp.Tests;
 
 /// <summary>
-/// Tests for <see cref="ImageTools"/> — validates model selection,
-/// payload construction, and response parsing against a mock HTTP transport.
+/// Tests for <see cref="ImageTools"/> — validates model selection, payload construction,
+/// parameter validation, inline image content, local file saving, async jobs and progress
+/// reporting against a mock HTTP transport.
 /// </summary>
-public class ImageToolsTests
+public class ImageToolsTests : IDisposable
 {
     private const string ApiKeyEnvVar = "SENSENOVA_IMAGE_MCP_KEY";
     private const string FakeKey = "TEST_KEY_12345";
 
-    // ── helpers ────────────────────────────────────────────────────────
+    // Minimal bytes with a PNG signature (enough for MIME sniffing).
+    private static readonly byte[] PngBytes = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4, 5, 6, 7, 8];
 
-    private static void SetKey() =>
-        Environment.SetEnvironmentVariable(ApiKeyEnvVar, FakeKey);
+    private static readonly byte[] OtherPngBytes = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7, 6, 5, 4, 3, 2];
 
-    private static void ClearKey() =>
-        Environment.SetEnvironmentVariable(ApiKeyEnvVar, null);
+    private readonly HttpClient _originalClient = ImageTools.HttpClient;
+    private readonly TimeSpan _originalSyncWait = ImageTools.SyncWait;
+    private readonly TimeSpan _originalProgressInterval = ImageTools.ProgressInterval;
+    private readonly TimeSpan _originalJobTimeout = ImageTools.JobTimeout;
+    private readonly TimeSpan _originalJobRetention = ImageTools.JobRetention;
+    private readonly string _tempDir;
 
-    /// <summary>Builds a valid SenseNova /v1/images/generations response.</summary>
-    private static string GenGenResponse(string baseUrl, int n = 1)
+    public ImageToolsTests()
     {
-        var items = Enumerable.Range(0, n)
-            .Select(i => $"{{\"url\":\"{baseUrl}/img_{i}.png\"}}")
-            .Aggregate((a, b) => $"{a},{b}");
-        return $"{{\"data\":[{items}]}}";
+        _tempDir = Path.Combine(Path.GetTempPath(), "sensenova-image-mcp-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_tempDir);
+        Environment.SetEnvironmentVariable(ApiKeyEnvVar, FakeKey);
+        Environment.SetEnvironmentVariable("SENSENOVA_IMAGE_MCP_BASE_URL", null);
+        ImageTools.SyncWait = TimeSpan.FromSeconds(5);
+        ImageTools.ProgressInterval = TimeSpan.FromSeconds(5);
     }
 
-    /// <summary>Builds a valid SenseNova /v1/images/edits response.</summary>
-    private static string GenEditResponse(string baseUrl, int n = 1) =>
-        GenGenResponse(baseUrl, n);
+    public void Dispose()
+    {
+        ImageTools.HttpClient = _originalClient;
+        ImageTools.SyncWait = _originalSyncWait;
+        ImageTools.ProgressInterval = _originalProgressInterval;
+        ImageTools.JobTimeout = _originalJobTimeout;
+        ImageTools.JobRetention = _originalJobRetention;
+        Environment.SetEnvironmentVariable("SENSENOVA_IMAGE_MCP_BASE_URL", null);
+        Environment.SetEnvironmentVariable(ApiKeyEnvVar, null);
+        try { Directory.Delete(_tempDir, recursive: true); } catch { /* best effort */ }
+    }
 
-    /// <summary>Builds an HTTP error response body.</summary>
+    // ── helpers ────────────────────────────────────────────────────────
+
+    private static string B64Response(byte[] png, int n = 1, string? revised = null)
+    {
+        var b64 = Convert.ToBase64String(png);
+        var items = Enumerable.Range(0, n).Select(_ =>
+        {
+            var json = $"{{\"b64_json\":\"{b64}\",\"mime_type\":\"image/png\"";
+            if (revised is not null)
+            {
+                json += $",\"revised_prompt\":\"{revised}\"";
+            }
+            return json + "}";
+        });
+        return $"{{\"data\":[{string.Join(",", items)}]}}";
+    }
+
+    private static string UrlResponse(params string[] urls)
+    {
+        var items = urls.Select(u => $"{{\"url\":\"{u}\"}}");
+        return $"{{\"data\":[{string.Join(",", items)}]}}";
+    }
+
     private static string GenError(int status, string reason) =>
         $"{{\"error\":{{\"code\":{status},\"message\":\"{reason}\"}}}}";
 
-    private class MockHandler : HttpMessageHandler
+    private sealed class MockHandler : HttpMessageHandler
     {
         private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _factory;
+
         public MockHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> f) =>
             _factory = f;
+
+        public MockHandler(Func<HttpRequestMessage, HttpResponseMessage> f) :
+            this((req, ct) => Task.FromResult(f(req)))
+        {
+        }
+
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage req, CancellationToken ct) => _factory(req, ct);
     }
 
-    /// <summary>Injects a mock HttpClient into ImageTools' static field and runs the action.</summary>
-    private static async Task WithMock(HttpClient hc, Func<Task> act)
+    private static HttpResponseMessage OkJson(string json) => new(HttpStatusCode.OK)
     {
-        var field = typeof(ImageTools).GetField("HttpClient",
-            System.Reflection.BindingFlags.NonPublic |
-            System.Reflection.BindingFlags.Static);
-        if (field == null)
-            throw new InvalidOperationException("Cannot find ImageTools.HttpClient — API may have changed.");
-        field.SetValue(null, hc);
-        try { await act(); }
-        finally { field.SetValue(null, null); }
+        Content = new StringContent(json, Encoding.UTF8, "application/json"),
+    };
+
+    private static HttpResponseMessage OkBytes(byte[] bytes, string mime = "image/png")
+    {
+        var content = new ByteArrayContent(bytes);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(mime);
+        return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
     }
 
-    /// <summary>Injects a mock HttpClient and returns the result of the func.</summary>
-    private static async Task<T> WithMock<T>(HttpClient hc, Func<Task<T>> act)
+    private static async Task<CallToolResult> RunWithMock(
+        HttpClient client,
+        Func<Task<CallToolResult>> action)
     {
-        var field = typeof(ImageTools).GetField("HttpClient",
-            System.Reflection.BindingFlags.NonPublic |
-            System.Reflection.BindingFlags.Static);
-        if (field == null)
-            throw new InvalidOperationException("Cannot find ImageTools.HttpClient — API may have changed.");
-        field.SetValue(null, hc);
-        try { return await act(); }
-        finally { field.SetValue(null, null); }
+        ImageTools.HttpClient = client;
+        return await action();
     }
 
-    // ── test: missing API key ─────────────────────────────────────────
+    private static string TextOf(CallToolResult result) =>
+        string.Join("\n", result.Content.OfType<TextContentBlock>().Select(t => t.Text));
+
+    private static List<ImageContentBlock> ImagesOf(CallToolResult result) =>
+        result.Content.OfType<ImageContentBlock>().ToList();
+
+    private static JsonElement Structured(CallToolResult result)
+    {
+        Assert.NotNull(result.StructuredContent);
+        return result.StructuredContent!.Value;
+    }
+
+    private static string JobIdOf(CallToolResult result) =>
+        Structured(result).GetProperty("jobId").GetString()!;
+
+    private sealed class ProgressRecorder : IProgress<ProgressNotificationValue>
+    {
+        public List<ProgressNotificationValue> Values { get; } = [];
+        public void Report(ProgressNotificationValue value) => Values.Add(value);
+    }
+
+    // ── missing API key ────────────────────────────────────────────────
 
     [Fact]
-    public async Task GenerateImage_ThrowsWhenApiKeyMissing()
+    public async Task GenerateImage_ReturnsErrorWhenApiKeyMissing()
     {
-        ClearKey();
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => ImageTools.GenerateImage("test prompt"));
-        Assert.Contains(ApiKeyEnvVar, ex.Message);
+        Environment.SetEnvironmentVariable(ApiKeyEnvVar, null);
+        using var client = new HttpClient(new MockHandler(_ => throw new InvalidOperationException("must not call")));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("test prompt"));
+
+        Assert.True(result.IsError);
+        Assert.Contains(ApiKeyEnvVar, TextOf(result));
     }
 
     [Fact]
-    public async Task EditImage_ThrowsWhenApiKeyMissing()
+    public async Task EditImage_ReturnsErrorWhenApiKeyMissing()
     {
-        ClearKey();
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => ImageTools.EditImage("change bg", "https://example.test/in.png"));
-        Assert.Contains(ApiKeyEnvVar, ex.Message);
+        Environment.SetEnvironmentVariable(ApiKeyEnvVar, null);
+        using var client = new HttpClient(new MockHandler(_ => throw new InvalidOperationException("must not call")));
+
+        var result = await RunWithMock(client, () =>
+            ImageTools.EditImage("change bg", image: "https://example.test/in.png"));
+
+        Assert.True(result.IsError);
+        Assert.Contains(ApiKeyEnvVar, TextOf(result));
     }
 
-    // ── test: model selection ────────────────────────────────────────
+    // ── model selection ────────────────────────────────────────────────
 
     [Fact]
     public async Task GenerateImage_DefaultModelUsesLite()
     {
-        SetKey();
-        bool gotFast = false;
-        var h = new MockHandler(async (req, ct) =>
+        string? payload = null;
+        using var client = new HttpClient(new MockHandler(async (req, ct) =>
         {
-            var body = await req.Content!.ReadAsStringAsync(ct);
-            if (body.Contains("\"sensenova-u1.5-fast\"")) gotFast = true;
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(GenGenResponse("https://u.test/g"))
-            };
-        });
-        using var hc = new HttpClient(h);
-        await WithMock(hc, async () =>
-        {
-            await ImageTools.GenerateImage("red apple", fastMode: false);
-            Assert.False(gotFast);
-        });
+            payload = await req.Content!.ReadAsStringAsync(ct);
+            return OkJson(B64Response(PngBytes));
+        }));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("red apple"));
+
+        Assert.False(result.IsError);
+        Assert.Contains("\"model\":\"sensenova-u1.5-lite\"", payload);
     }
 
     [Fact]
-    public async Task GenerateImage_FastModeUsesFastModel()
+    public async Task GenerateImage_ModelNameUsesFastModel()
     {
-        SetKey();
-        bool gotFast = false;
-        var h = new MockHandler(async (req, ct) =>
+        string? payload = null;
+        using var client = new HttpClient(new MockHandler(async (req, ct) =>
         {
-            var body = await req.Content!.ReadAsStringAsync(ct);
-            if (body.Contains("\"sensenova-u1.5-fast\"")) gotFast = true;
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(GenGenResponse("https://u.test/g"))
-            };
-        });
-        using var hc = new HttpClient(h);
-        await WithMock(hc, async () =>
+            payload = await req.Content!.ReadAsStringAsync(ct);
+            return OkJson(B64Response(PngBytes));
+        }));
+
+        var result = await RunWithMock(client, () =>
+            ImageTools.GenerateImage("red apple", model: "sensenova-u1.5-fast"));
+
+        Assert.False(result.IsError);
+        Assert.Contains("\"model\":\"sensenova-u1.5-fast\"", payload);
+    }
+
+    [Theory]
+    [InlineData("fast", "sensenova-u1.5-fast")]
+    [InlineData("FAST", "sensenova-u1.5-fast")]
+    [InlineData("lite", "sensenova-u1.5-lite")]
+    [InlineData("sensenova-u1.5-lite", "sensenova-u1.5-lite")]
+    public async Task GenerateImage_ModelAliasesAreAccepted(string asked, string expected)
+    {
+        string? payload = null;
+        using var client = new HttpClient(new MockHandler(async (req, ct) =>
         {
-            await ImageTools.GenerateImage("red apple", fastMode: true);
-            Assert.True(gotFast);
-        });
+            payload = await req.Content!.ReadAsStringAsync(ct);
+            return OkJson(B64Response(PngBytes));
+        }));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("x", model: asked));
+
+        Assert.False(result.IsError);
+        Assert.Contains($"\"model\":\"{expected}\"", payload);
+    }
+
+    [Fact]
+    public async Task GenerateImage_UnknownModelReturnsError()
+    {
+        using var client = new HttpClient(new MockHandler(_ => throw new InvalidOperationException("must not call")));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("x", model: "dall-e-3"));
+
+        Assert.True(result.IsError);
+        Assert.Contains("Unknown model", TextOf(result));
     }
 
     [Fact]
     public async Task EditImage_DefaultModelUsesLite()
     {
-        SetKey();
-        bool gotFast = false;
-        var h = new MockHandler(async (req, ct) =>
+        string? payload = null;
+        using var client = new HttpClient(new MockHandler(async (req, ct) =>
         {
-            var body = await req.Content!.ReadAsStringAsync(ct);
-            if (body.Contains("\"sensenova-u1.5-fast\"")) gotFast = true;
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(GenEditResponse("https://u.test/e"))
-            };
-        });
-        using var hc = new HttpClient(h);
-        await WithMock(hc, async () =>
-        {
-            await ImageTools.EditImage("mountains", "https://u.test/in.png", fastMode: false);
-            Assert.False(gotFast);
-        });
+            payload = await req.Content!.ReadAsStringAsync(ct);
+            return OkJson(B64Response(PngBytes));
+        }));
+
+        var result = await RunWithMock(client, () =>
+            ImageTools.EditImage("mountains", image: "https://u.test/in.png"));
+
+        Assert.False(result.IsError);
+        Assert.Contains("\"model\":\"sensenova-u1.5-lite\"", payload);
     }
 
     [Fact]
-    public async Task EditImage_FastModeUsesFastModel()
+    public async Task EditImage_FastModelUsesFastModel()
     {
-        SetKey();
-        bool gotFast = false;
-        var h = new MockHandler(async (req, ct) =>
+        string? payload = null;
+        using var client = new HttpClient(new MockHandler(async (req, ct) =>
         {
-            var body = await req.Content!.ReadAsStringAsync(ct);
-            if (body.Contains("\"sensenova-u1.5-fast\"")) gotFast = true;
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(GenEditResponse("https://u.test/e"))
-            };
-        });
-        using var hc = new HttpClient(h);
-        await WithMock(hc, async () =>
-        {
-            await ImageTools.EditImage("mountains", "https://u.test/in.png", fastMode: true);
-            Assert.True(gotFast);
-        });
+            payload = await req.Content!.ReadAsStringAsync(ct);
+            return OkJson(B64Response(PngBytes));
+        }));
+
+        var result = await RunWithMock(client, () =>
+            ImageTools.EditImage("mountains", image: "https://u.test/in.png", model: "fast"));
+
+        Assert.False(result.IsError);
+        Assert.Contains("\"model\":\"sensenova-u1.5-fast\"", payload);
     }
 
-    // ── test: payload fields ───────────────────────────────────────────
+    // ── payload fields ─────────────────────────────────────────────────
 
     [Fact]
     public async Task GenerateImage_PayloadContainsExpectedFields()
     {
-        SetKey();
         var captured = new List<string>();
-        var h = new MockHandler(async (req, ct) =>
+        using var client = new HttpClient(new MockHandler(async (req, ct) =>
         {
             captured.Add(await req.Content!.ReadAsStringAsync(ct));
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(GenGenResponse("https://u.test/out"))
-            };
-        });
-        using var hc = new HttpClient(h);
-        await WithMock(hc, async () =>
-        {
-            await ImageTools.GenerateImage("a sunset over the ocean", fastMode: false,
-                                size: "1920x1080", n: 2, watermark: true, promptExtend: false);
-            var body = captured[0];
-            Assert.Contains("\"model\":\"sensenova-u1.5-lite\"", body);
-            Assert.Contains("\"prompt\":\"a sunset over the ocean\"", body);
-            Assert.Contains("\"size\":\"1920x1080\"", body);
-            Assert.Contains("\"n\":2", body);
-            Assert.Contains("\"watermark\":true", body);
-            Assert.Contains("\"prompt_extend\":false", body);
-            Assert.Contains("\"response_format\":\"url\"", body);
-            Assert.Contains("\"output_format\":\"png\"", body);
-        });
+            return OkJson(B64Response(PngBytes));
+        }));
+
+        var result = await RunWithMock(client, () =>
+            ImageTools.GenerateImage("a sunset over the ocean",
+                size: "1920x1088", n: 2, watermark: true, promptExtend: false));
+
+        Assert.False(result.IsError);
+        var body = captured[0];
+        Assert.Contains("\"model\":\"sensenova-u1.5-lite\"", body);
+        Assert.Contains("\"prompt\":\"a sunset over the ocean\"", body);
+        Assert.Contains("\"size\":\"1920x1088\"", body);
+        Assert.Contains("\"n\":2", body);
+        Assert.Contains("\"watermark\":true", body);
+        Assert.Contains("\"prompt_extend\":false", body);
+        Assert.Contains("\"response_format\":\"b64_json\"", body);
+        Assert.Contains("\"output_format\":\"png\"", body);
     }
 
     [Fact]
     public async Task EditImage_PayloadContainsExpectedFields()
     {
-        SetKey();
         var captured = new List<string>();
-        var h = new MockHandler(async (req, ct) =>
+        using var client = new HttpClient(new MockHandler(async (req, ct) =>
         {
             captured.Add(await req.Content!.ReadAsStringAsync(ct));
-            return new HttpResponseMessage(HttpStatusCode.OK)
+            return OkJson(B64Response(PngBytes));
+        }));
+
+        var result = await RunWithMock(client, () =>
+            ImageTools.EditImage("make it greyscale", image: "https://u.test/input.jpg",
+                size: "1024x1024", n: 1, watermark: false, promptExtend: true));
+
+        Assert.False(result.IsError);
+        var body = captured[0];
+        Assert.Contains("\"model\":\"sensenova-u1.5-lite\"", body);
+        Assert.Contains("\"prompt\":\"make it greyscale\"", body);
+        Assert.Contains("\"images\":[{\"image_url\":\"https://u.test/input.jpg\"}]", body);
+        Assert.Contains("\"size\":\"1024x1024\"", body);
+        Assert.Contains("\"response_format\":\"b64_json\"", body);
+    }
+
+    [Fact]
+    public async Task EditImage_DefaultsToAutoSize()
+    {
+        string? payload = null;
+        using var client = new HttpClient(new MockHandler(async (req, ct) =>
+        {
+            payload = await req.Content!.ReadAsStringAsync(ct);
+            return OkJson(B64Response(PngBytes));
+        }));
+
+        var result = await RunWithMock(client, () =>
+            ImageTools.EditImage("change", image: "https://u.test/in.png"));
+
+        Assert.False(result.IsError);
+        Assert.Contains("\"size\":\"auto\"", payload);
+    }
+
+    [Fact]
+    public async Task EditImage_AcceptsMultipleReferenceImages()
+    {
+        string? payload = null;
+        using var client = new HttpClient(new MockHandler(async (req, ct) =>
+        {
+            payload = await req.Content!.ReadAsStringAsync(ct);
+            return OkJson(B64Response(PngBytes));
+        }));
+
+        var result = await RunWithMock(client, () =>
+            ImageTools.EditImage("combine these",
+                image: "https://u.test/a.png",
+                images: ["https://u.test/b.png", "data:image/png;base64,AAAA"]));
+
+        Assert.False(result.IsError);
+        using var doc = JsonDocument.Parse(payload!);
+        var refs = doc.RootElement.GetProperty("images").EnumerateArray()
+            .Select(e => e.GetProperty("image_url").GetString()).ToArray();
+        string?[] expected = ["https://u.test/a.png", "https://u.test/b.png", "data:image/png;base64,AAAA"];
+        Assert.Equal(expected, refs);
+    }
+
+    // ── inline image content and response parsing ──────────────────────
+
+    [Fact]
+    public async Task GenerateImage_ReturnsInlineImageContent()
+    {
+        using var client = new HttpClient(new MockHandler(_ => OkJson(B64Response(PngBytes, n: 2, revised: "a red apple"))));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("red apple", n: 2));
+
+        Assert.False(result.IsError);
+        var images = ImagesOf(result);
+        Assert.Equal(2, images.Count);
+        Assert.All(images, img =>
+        {
+            Assert.Equal("image/png", img.MimeType);
+            Assert.Equal(PngBytes, img.DecodedData.ToArray());
+        });
+        var text = TextOf(result);
+        Assert.Contains("Generated 2 images", text);
+        Assert.Contains("The model drew from this prompt: a red apple", text);
+        var structured = Structured(result);
+        Assert.Equal("completed", structured.GetProperty("status").GetString());
+        Assert.Equal(2, structured.GetProperty("images").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task GenerateImage_FallsBackToDownloadingUrl()
+    {
+        var requests = new List<HttpRequestMessage>();
+        using var client = new HttpClient(new MockHandler((req, ct) =>
+        {
+            requests.Add(req);
+            return Task.FromResult(req.Method == HttpMethod.Post
+                ? OkJson(UrlResponse("https://cdn.test/img.png"))
+                : OkBytes(PngBytes));
+        }));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("test"));
+
+        Assert.False(result.IsError);
+        Assert.Equal(2, requests.Count);
+        var images = ImagesOf(result);
+        Assert.Single(images);
+        Assert.Equal(PngBytes, images[0].DecodedData.ToArray());
+        Assert.Contains("https://cdn.test/img.png", TextOf(result));
+    }
+
+    [Fact]
+    public async Task GenerateImage_UrlDownloadFailureStillReturnsUrl()
+    {
+        using var client = new HttpClient(new MockHandler(req => req.Method == HttpMethod.Post
+            ? OkJson(UrlResponse("https://cdn.test/img.png"))
+            : new HttpResponseMessage(HttpStatusCode.InternalServerError)));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("test"));
+
+        Assert.False(result.IsError);
+        Assert.Empty(ImagesOf(result));
+        Assert.Contains("https://cdn.test/img.png", TextOf(result));
+        Assert.Contains("could not be downloaded", TextOf(result));
+    }
+
+    [Fact]
+    public async Task GenerateImage_EmptyDataReturnsError()
+    {
+        using var client = new HttpClient(new MockHandler(_ => OkJson("{\"data\":[]}")));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("test"));
+
+        Assert.True(result.IsError);
+        Assert.Contains("did not contain any image data", TextOf(result));
+    }
+
+    [Fact]
+    public async Task GenerateImage_HttpErrorReturnsError()
+    {
+        using var client = new HttpClient(new MockHandler(_ => new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+        {
+            Content = new StringContent(GenError(429, "rate limit")),
+        }));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("test"));
+
+        Assert.True(result.IsError);
+        Assert.Contains("429", TextOf(result));
+        Assert.Contains("rate limit", TextOf(result));
+    }
+
+    // ── saving files ───────────────────────────────────────────────────
+
+    [Fact]
+    public async Task GenerateImage_SavesToFileAndNeverOverwrites()
+    {
+        using var client = new HttpClient(new MockHandler((req, ct) =>
+        {
+            // Return different bytes for the second call.
+            var body = req.Content!.ReadAsStringAsync(ct).GetAwaiter().GetResult();
+            var bytes = body.Contains("second") ? OtherPngBytes : PngBytes;
+            return Task.FromResult(OkJson(B64Response(bytes)));
+        }));
+
+        var target = Path.Combine(_tempDir, "hero.png");
+
+        var first = await RunWithMock(client, () => ImageTools.GenerateImage("first", path: target));
+        Assert.False(first.IsError);
+        Assert.Equal(PngBytes, File.ReadAllBytes(target));
+        Assert.Equal(target, Structured(first).GetProperty("images")[0].GetProperty("path").GetString());
+
+        var second = await RunWithMock(client, () => ImageTools.GenerateImage("second", path: target));
+        Assert.False(second.IsError);
+        var secondPath = Path.Combine(_tempDir, "hero-1.png");
+        Assert.Equal(OtherPngBytes, File.ReadAllBytes(secondPath));
+        Assert.Equal(PngBytes, File.ReadAllBytes(target));
+        Assert.Contains(secondPath, TextOf(second));
+    }
+
+    [Fact]
+    public async Task GenerateImage_MultipleImagesAddNumberToFileName()
+    {
+        using var client = new HttpClient(new MockHandler(_ => OkJson(B64Response(PngBytes, n: 2))));
+
+        var target = Path.Combine(_tempDir, "hero.png");
+        var result = await RunWithMock(client, () =>
+            ImageTools.GenerateImage("two", n: 2, path: target));
+
+        Assert.False(result.IsError);
+        Assert.True(File.Exists(Path.Combine(_tempDir, "hero-1.png")));
+        Assert.True(File.Exists(Path.Combine(_tempDir, "hero-2.png")));
+        Assert.False(File.Exists(target));
+    }
+
+    [Fact]
+    public async Task GenerateImage_PathEndingWithSeparatorIsFolder()
+    {
+        using var client = new HttpClient(new MockHandler(_ => OkJson(B64Response(PngBytes))));
+
+        var folder = Path.Combine(_tempDir, "art");
+        var result = await RunWithMock(client, () =>
+            ImageTools.GenerateImage("one", path: folder + Path.DirectorySeparatorChar));
+
+        Assert.False(result.IsError);
+        var saved = Path.Combine(folder, "image-1.png");
+        Assert.True(File.Exists(saved));
+        Assert.Equal(PngBytes, File.ReadAllBytes(saved));
+    }
+
+    [Fact]
+    public async Task EditImage_SavesEditedImageToFile()
+    {
+        using var client = new HttpClient(new MockHandler(_ => OkJson(B64Response(PngBytes))));
+
+        var target = Path.Combine(_tempDir, "nested", "edited.png");
+        var result = await RunWithMock(client, () =>
+            ImageTools.EditImage("edit", image: "https://u.test/in.png", path: target));
+
+        Assert.False(result.IsError);
+        Assert.True(File.Exists(target));
+        Assert.Equal(PngBytes, File.ReadAllBytes(target));
+        Assert.Contains(target, TextOf(result));
+    }
+
+    // ── async jobs and generation-result ───────────────────────────────
+
+    [Fact]
+    public async Task GenerateImage_ReturnsPendingJobThenGenerationResultCompletes()
+    {
+        ImageTools.SyncWait = TimeSpan.Zero;
+        using var client = new HttpClient(new MockHandler(async (req, ct) =>
+        {
+            await Task.Delay(200, ct);
+            return OkJson(B64Response(PngBytes));
+        }));
+
+        var pending = await RunWithMock(client, () => ImageTools.GenerateImage("slow image"));
+        Assert.False(pending.IsError);
+        var structured = Structured(pending);
+        Assert.Equal("pending", structured.GetProperty("status").GetString());
+        var jobId = JobIdOf(pending);
+        Assert.False(string.IsNullOrWhiteSpace(jobId));
+        Assert.Empty(ImagesOf(pending));
+        Assert.Contains("generation-result", TextOf(pending));
+        Assert.Contains(jobId, TextOf(pending));
+
+        ImageTools.SyncWait = TimeSpan.FromSeconds(5);
+        var completed = await ImageTools.GenerationResult(jobId);
+        Assert.False(completed.IsError);
+        Assert.Equal("completed", Structured(completed).GetProperty("status").GetString());
+        Assert.Equal(jobId, JobIdOf(completed));
+        Assert.Single(ImagesOf(completed));
+        Assert.Equal(PngBytes, ImagesOf(completed)[0].DecodedData.ToArray());
+
+        // Asking again returns the same completed result.
+        var again = await ImageTools.GenerationResult(jobId);
+        Assert.False(again.IsError);
+        Assert.Equal("completed", Structured(again).GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task GenerationResult_PendingAgainWhenStillRunning()
+    {
+        ImageTools.SyncWait = TimeSpan.Zero;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var client = new HttpClient(new MockHandler(async (req, ct) =>
+        {
+            await release.Task.WaitAsync(ct);
+            return OkJson(B64Response(PngBytes));
+        }));
+
+        var pending = await RunWithMock(client, () => ImageTools.GenerateImage("slow"));
+        var jobId = JobIdOf(pending);
+
+        var stillPending = await ImageTools.GenerationResult(jobId);
+        Assert.False(stillPending.IsError);
+        Assert.Equal("pending", Structured(stillPending).GetProperty("status").GetString());
+        Assert.Equal(jobId, JobIdOf(stillPending));
+
+        release.SetResult();
+        ImageTools.SyncWait = TimeSpan.FromSeconds(5);
+        var completed = await ImageTools.GenerationResult(jobId);
+        Assert.False(completed.IsError);
+        Assert.Equal("completed", Structured(completed).GetProperty("status").GetString());
+        Assert.Single(ImagesOf(completed));
+    }
+
+    [Fact]
+    public async Task GenerationResult_UnknownIdReturnsError()
+    {
+        var result = await ImageTools.GenerationResult("does-not-exist");
+
+        Assert.True(result.IsError);
+        Assert.Contains("No image generation job found", TextOf(result));
+    }
+
+    [Fact]
+    public async Task GenerateImage_BackgroundJobErrorIsReturnedFromGenerationResult()
+    {
+        ImageTools.SyncWait = TimeSpan.Zero;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var client = new HttpClient(new MockHandler(async (req, ct) =>
+        {
+            await release.Task.WaitAsync(ct);
+            return new HttpResponseMessage(HttpStatusCode.TooManyRequests)
             {
-                Content = new StringContent(GenEditResponse("https://u.test/out"))
+                Content = new StringContent(GenError(429, "rate limit")),
             };
-        });
-        using var hc = new HttpClient(h);
-        await WithMock(hc, async () =>
-        {
-            await ImageTools.EditImage("make it greyscale", "https://u.test/input.jpg",
-                            fastMode: false, n: 1, watermark: false, promptExtend: true);
-            var body = captured[0];
-            Assert.Contains("\"model\":\"sensenova-u1.5-lite\"", body);
-            Assert.Contains("\"prompt\":\"make it greyscale\"", body);
-            Assert.Contains("\"image_url\":\"https://u.test/input.jpg\"", body);
-            Assert.Contains("\"images\":[", body);
-            Assert.Contains("\"size\":\"auto\"", body);
-            Assert.Contains("\"response_format\":\"url\"", body);
-        });
+        }));
+
+        var pending = await RunWithMock(client, () => ImageTools.GenerateImage("fails later"));
+        var jobId = JobIdOf(pending);
+
+        release.SetResult();
+        ImageTools.SyncWait = TimeSpan.FromSeconds(5);
+        var result = await ImageTools.GenerationResult(jobId);
+
+        Assert.True(result.IsError);
+        Assert.Contains("429", TextOf(result));
+        Assert.Contains("rate limit", TextOf(result));
     }
 
-    // ── test: response parsing ─────────────────────────────────────────
+    // ── progress notifications ─────────────────────────────────────────
 
     [Fact]
-    public async Task GenerateImage_ReturnsUrlList()
+    public async Task GenerateImage_ReportsProgressWhileWaiting()
     {
-        SetKey();
-        var h = new MockHandler(async (req, ct) => new HttpResponseMessage(HttpStatusCode.OK)
+        ImageTools.SyncWait = TimeSpan.FromSeconds(5);
+        ImageTools.ProgressInterval = TimeSpan.FromMilliseconds(10);
+        using var client = new HttpClient(new MockHandler(async (req, ct) =>
         {
-            Content = new StringContent(GenGenResponse("https://cdn.test", n: 2))
-        });
-        using var hc = new HttpClient(h);
-        var img = await WithMock(hc, () => ImageTools.GenerateImage("test"));
-        Assert.Equal(2, img.Urls.Count);
-        Assert.EndsWith("img_0.png", img.Urls[0]);
-        Assert.EndsWith("img_1.png", img.Urls[1]);
+            await Task.Delay(120, ct);
+            return OkJson(B64Response(PngBytes));
+        }));
+
+        var recorder = new ProgressRecorder();
+        var result = await RunWithMock(client, () =>
+            ImageTools.GenerateImage("slow", progress: recorder));
+
+        Assert.False(result.IsError);
+        Assert.Equal("completed", Structured(result).GetProperty("status").GetString());
+        Assert.NotEmpty(recorder.Values);
+        Assert.All(recorder.Values, v => Assert.Contains("still running", v.Message));
+    }
+
+    // ── validation ─────────────────────────────────────────────────────
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(5)]
+    [InlineData(-1)]
+    public async Task GenerateImage_InvalidCountReturnsError(int n)
+    {
+        using var client = new HttpClient(new MockHandler(_ => throw new InvalidOperationException("must not call")));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("x", n: n));
+
+        Assert.True(result.IsError);
+        Assert.Contains("n must be between 1 and 4", TextOf(result));
+    }
+
+    [Theory]
+    [InlineData("1000x1000", "multiples of 32")]
+    [InlineData("256x256", "between 512 and 4096")]
+    [InlineData("5000x1024", "between 512 and 4096")]
+    [InlineData("4096x1024", "aspect ratio")]
+    [InlineData("1024x3104", "aspect ratio")]
+    [InlineData("wide", "Expected WIDTHxHEIGHT")]
+    [InlineData("auto", "size must be")]
+    public async Task GenerateImage_InvalidSizeReturnsError(string size, string expectedMessage)
+    {
+        using var client = new HttpClient(new MockHandler(_ => throw new InvalidOperationException("must not call")));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("x", size: size));
+
+        Assert.True(result.IsError);
+        Assert.Contains(expectedMessage, TextOf(result));
+    }
+
+    [Theory]
+    [InlineData("1024x1024", "1024x1024")]
+    [InlineData("1920x1088", "1920x1088")]
+    [InlineData("2752x1536", "2752x1536")]
+    [InlineData("2k", "2K")]
+    [InlineData("4K", "4K")]
+    public void NormalizeSize_AcceptsValidSizes(string input, string expected)
+    {
+        Assert.Equal(expected, ImageTools.NormalizeSize(input, allowAuto: false));
+    }
+
+    [Theory]
+    [InlineData("auto", true, "auto")]
+    [InlineData("AUTO", true, "auto")]
+    public void NormalizeSize_AcceptsAutoWhenAllowed(string input, bool allowAuto, string expected)
+    {
+        Assert.Equal(expected, ImageTools.NormalizeSize(input, allowAuto));
     }
 
     [Fact]
-    public async Task EditImage_ReturnsSingleUrl()
+    public async Task EditImage_RequiresAtLeastOneInputImage()
     {
-        SetKey();
-        var h = new MockHandler(async (req, ct) => new HttpResponseMessage(HttpStatusCode.OK)
-        {
-            Content = new StringContent(GenEditResponse("https://cdn.test/edit"))
-        });
-        using var hc = new HttpClient(h);
-        var img = await WithMock(hc, () => ImageTools.EditImage("change", "https://u.test/in.png"));
-        Assert.Single(img.Urls);
-        Assert.EndsWith("img_0.png", img.Urls[0]);
+        using var client = new HttpClient(new MockHandler(_ => throw new InvalidOperationException("must not call")));
+
+        var result = await RunWithMock(client, () => ImageTools.EditImage("change"));
+
+        Assert.True(result.IsError);
+        Assert.Contains("at least one input image", TextOf(result));
     }
 
     [Fact]
-    public async Task GenerateImage_HttpErrorThrows()
+    public async Task EditImage_RejectsPlainBase64WithoutPrefix()
     {
-        SetKey();
-        var h = new MockHandler(async (req, ct) => new HttpResponseMessage(HttpStatusCode.TooManyRequests)
-        {
-            Content = new StringContent(GenError(429, "rate limit"))
-        });
-        using var hc = new HttpClient(h);
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => WithMock(hc, () => ImageTools.GenerateImage("test")));
-        Assert.Contains("429", ex.Message);
-        Assert.Contains("rate limit", ex.Message);
+        using var client = new HttpClient(new MockHandler(_ => throw new InvalidOperationException("must not call")));
+
+        var result = await RunWithMock(client, () =>
+            ImageTools.EditImage("change", image: "iVBORw0KGgoAAAANSUhEUg=="));
+
+        Assert.True(result.IsError);
+        Assert.Contains("http(s) URL or a base64 data URI", TextOf(result));
     }
 
-    [Fact]
-    public async Task GenerateImage_NoUrlsThrows()
-    {
-        SetKey();
-        var h = new MockHandler(async (req, ct) => new HttpResponseMessage(HttpStatusCode.OK)
-        {
-            Content = new StringContent("{\"data\":[]}")
-        });
-        using var hc = new HttpClient(h);
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => WithMock(hc, () => ImageTools.GenerateImage("test")));
-        Assert.Contains("did not contain any image URL", ex.Message);
-    }
-
-    // ── test: base URL override ────────────────────────────────────────
+    // ── base URL, headers, content type ────────────────────────────────
 
     [Fact]
     public async Task GenerateImage_UsesCustomBaseUrl()
     {
-        SetKey();
         Environment.SetEnvironmentVariable("SENSENOVA_IMAGE_MCP_BASE_URL", "https://custom.test/v1");
-        try
+        Uri? requestUri = null;
+        using var client = new HttpClient(new MockHandler((req, ct) =>
         {
-            var h = new MockHandler(async (req, ct) => new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(GenGenResponse("https://custom.test/img"))
-            });
-            using var hc = new HttpClient(h);
-            var img = await WithMock(hc, () => ImageTools.GenerateImage("x"));
-            Assert.Single(img.Urls);
-        }
-        finally { Environment.SetEnvironmentVariable("SENSENOVA_IMAGE_MCP_BASE_URL", null); }
-    }
+            requestUri = req.RequestUri;
+            return Task.FromResult(OkJson(B64Response(PngBytes)));
+        }));
 
-    // ── test: headers ─────────────────────────────────────────────────
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("x"));
 
-    [Fact]
-    public async Task GenerateImage_AuthHeaderSet()
-    {
-        SetKey();
-        bool hasAuth = false;
-        string authValue = "";
-        var h = new MockHandler(async (req, ct) =>
-        {
-            if (req.Headers.TryGetValues("Authorization", out var vals))
-            {
-                hasAuth = true;
-                authValue = vals.FirstOrDefault() ?? "";
-            }
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(GenGenResponse("https://u.test/img"))
-            };
-        });
-        using var hc = new HttpClient(h);
-        await WithMock(hc, () => ImageTools.GenerateImage("test"));
-        Assert.True(hasAuth);
-        Assert.StartsWith("Bearer ", authValue);
-        Assert.Equal($"Bearer {FakeKey}", authValue);
+        Assert.False(result.IsError);
+        Assert.Equal("https://custom.test/v1/images/generations", requestUri!.ToString());
     }
 
     [Fact]
-    public async Task GenerateImage_ContentTypeJson()
+    public async Task GenerateImage_AuthHeaderAndContentTypeSet()
     {
-        SetKey();
-        string ct = "";
-        var h = new MockHandler(async (req, ct0) =>
+        string? auth = null;
+        string? contentType = null;
+        using var client = new HttpClient(new MockHandler((req, ct) =>
         {
-            ct = req.Content?.Headers.ContentType?.MediaType ?? "";
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent(GenGenResponse("https://u.test/img"))
-            };
-        });
-        using var hc = new HttpClient(h);
-        await WithMock(hc, () => ImageTools.GenerateImage("test"));
-        Assert.Contains("application/json", ct);
+            auth = req.Headers.Authorization?.ToString();
+            contentType = req.Content?.Headers.ContentType?.MediaType;
+            return Task.FromResult(OkJson(B64Response(PngBytes)));
+        }));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("test"));
+
+        Assert.False(result.IsError);
+        Assert.Equal($"Bearer {FakeKey}", auth);
+        Assert.Equal("application/json", contentType);
     }
 }
