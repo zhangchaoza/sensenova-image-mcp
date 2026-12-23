@@ -21,13 +21,21 @@
     <!-- Set recommended package metadata -->
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageId>SensenovaImageMcp</PackageId>
+    <Title>SenseNova Image MCP</Title>
+    <Authors>zhangchaoza</Authors>
+    <Copyright>Copyright (c) 2026 zhangchaoza</Copyright>
+    <PackageProjectUrl>https://github.com/zhangchaoza/sensenova-image-mcp</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/zhangchaoza/sensenova-image-mcp</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
     <PackageTags>AI; MCP; server; stdio; sensenova; image</PackageTags>
     <Description>An MCP server exposing SenseNova U1.6 image generation and editing tools.</Description>
+    <PackageLicenseFile>LICENSE</PackageLicenseFile>
   </PropertyGroup>
 
   <!-- Include additional files for browsing the MCP server. -->
   <ItemGroup>
     <None Include=".mcp\server.json" Pack="true" PackagePath="/.mcp/" />
+    <None Include="..\LICENSE" Pack="true" PackagePath="/" />
     <None Include="README.md" Pack="true" PackagePath="/" />
   </ItemGroup>
 
