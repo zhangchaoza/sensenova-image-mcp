@@ -30,17 +30,22 @@ public class ImageToolsTests : IDisposable
 
     private static readonly byte[] OtherPngBytes = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7, 6, 5, 4, 3, 2];
 
+    private static readonly string DefaultModelsJson = ModelsJson(
+        ("sensenova-6.8-flash-lite", ["text"]),
+        ("sensenova-u1-fast", ["image"]),
+        ("sensenova-u1.5-lite", ["image"]),
+        ("sensenova-u1.6-lite", ["image"]),
+        ("sensenova-u1.6-fast", ["image"]));
+
     private readonly HttpClient _originalClient = ImageTools.HttpClient;
     private readonly TimeSpan _originalSyncWait = ImageTools.SyncWait;
     private readonly TimeSpan _originalProgressInterval = ImageTools.ProgressInterval;
     private readonly TimeSpan _originalJobTimeout = ImageTools.JobTimeout;
     private readonly TimeSpan _originalJobRetention = ImageTools.JobRetention;
-    private readonly string _tempDir;
+    private string? _tempDir;
 
     public ImageToolsTests()
     {
-        _tempDir = Path.Combine(Path.GetTempPath(), "sensenova-image-mcp-tests", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(_tempDir);
         Environment.SetEnvironmentVariable(ApiKeyEnvVar, FakeKey);
         Environment.SetEnvironmentVariable("SENSENOVA_IMAGE_MCP_BASE_URL", null);
         ImageTools.SyncWait = TimeSpan.FromSeconds(5);
@@ -56,7 +61,20 @@ public class ImageToolsTests : IDisposable
         ImageTools.JobRetention = _originalJobRetention;
         Environment.SetEnvironmentVariable("SENSENOVA_IMAGE_MCP_BASE_URL", null);
         Environment.SetEnvironmentVariable(ApiKeyEnvVar, null);
-        try { Directory.Delete(_tempDir, recursive: true); } catch { /* best effort */ }
+    }
+
+    private string TempDir
+    {
+        get
+        {
+            if (_tempDir is null)
+            {
+                _tempDir = Path.Combine(TestPaths.TempDirectory, "unit-tests", Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(_tempDir);
+            }
+
+            return _tempDir;
+        }
     }
 
     // ── helpers ────────────────────────────────────────────────────────
@@ -85,20 +103,46 @@ public class ImageToolsTests : IDisposable
     private static string GenError(int status, string reason) =>
         $"{{\"error\":{{\"code\":{status},\"message\":\"{reason}\"}}}}";
 
+    private static string ModelsJson(params (string Id, string[] OutputModalities)[] models)
+    {
+        var items = models.Select(model =>
+        {
+            var modalities = string.Join(",", model.OutputModalities.Select(m => $"\"{m}\""));
+            return $"{{\"id\":\"{model.Id}\",\"name\":\"{model.Id}\",\"output_modalities\":[{modalities}]}}";
+        });
+        return $"{{\"object\":\"list\",\"data\":[{string.Join(",", items)}]}}";
+    }
+
     private sealed class MockHandler : HttpMessageHandler
     {
         private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _factory;
+        private readonly Func<HttpRequestMessage, HttpResponseMessage>? _modelsFactory;
 
-        public MockHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> f) =>
+        public MockHandler(
+            Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> f,
+            Func<HttpRequestMessage, HttpResponseMessage>? modelsFactory = null)
+        {
             _factory = f;
+            _modelsFactory = modelsFactory;
+        }
 
-        public MockHandler(Func<HttpRequestMessage, HttpResponseMessage> f) :
-            this((req, ct) => Task.FromResult(f(req)))
+        public MockHandler(
+            Func<HttpRequestMessage, HttpResponseMessage> f,
+            Func<HttpRequestMessage, HttpResponseMessage>? modelsFactory = null) :
+            this((req, ct) => Task.FromResult(f(req)), modelsFactory)
         {
         }
 
         protected override Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage req, CancellationToken ct) => _factory(req, ct);
+            HttpRequestMessage req, CancellationToken ct)
+        {
+            if (req.Method == HttpMethod.Get &&
+                req.RequestUri?.AbsolutePath.EndsWith("/models", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                return Task.FromResult(_modelsFactory?.Invoke(req) ?? OkJson(DefaultModelsJson));
+            }
+            return _factory(req, ct);
+        }
     }
 
     private static HttpResponseMessage OkJson(string json) => new(HttpStatusCode.OK)
@@ -169,10 +213,21 @@ public class ImageToolsTests : IDisposable
         Assert.Contains(ApiKeyEnvVar, TextOf(result));
     }
 
-    // ── model selection ────────────────────────────────────────────────
+    // ── model list discovery ───────────────────────────────────────────
+
+    [Theory]
+    [InlineData(nameof(ImageTools.GenerateImage))]
+    [InlineData(nameof(ImageTools.EditImage))]
+    public void ToolMethods_DoNotExposeModelParameter(string methodName)
+    {
+        var method = typeof(ImageTools).GetMethod(methodName);
+
+        Assert.NotNull(method);
+        Assert.DoesNotContain(method.GetParameters(), parameter => parameter.Name == "model");
+    }
 
     [Fact]
-    public async Task GenerateImage_DefaultModelUsesLite()
+    public async Task GenerateImage_UsesLatestImageModelFromModelList()
     {
         string? payload = null;
         using var client = new HttpClient(new MockHandler(async (req, ct) =>
@@ -184,59 +239,200 @@ public class ImageToolsTests : IDisposable
         var result = await RunWithMock(client, () => ImageTools.GenerateImage("red apple"));
 
         Assert.False(result.IsError);
-        Assert.Contains("\"model\":\"sensenova-u1.5-lite\"", payload);
+        Assert.Contains("\"model\":\"sensenova-u1.6-lite\"", payload);
     }
 
     [Fact]
-    public async Task GenerateImage_ModelNameUsesFastModel()
+    public async Task GenerateImage_FetchesModelsAndUsesLatestImageModel()
+    {
+        var calls = new List<(string Method, string Path, string? Auth)>();
+        string? payload = null;
+        using var client = new HttpClient(new MockHandler(
+            async (req, ct) =>
+            {
+                calls.Add((req.Method.Method, req.RequestUri!.AbsolutePath,
+                    req.Headers.Authorization?.ToString()));
+                payload = await req.Content!.ReadAsStringAsync(ct);
+                return OkJson(B64Response(PngBytes));
+            },
+            req =>
+            {
+                calls.Add(("GET", req.RequestUri!.AbsolutePath,
+                    req.Headers.Authorization?.ToString()));
+                return OkJson(ModelsJson(
+                    ("sensenova-6.8-flash-lite", ["text"]),
+                    ("sensenova-u1.6-lite", ["image"]),
+                    ("sensenova-u1.7-lite", ["image"]),
+                    ("sensenova-u1.6-fast", ["image"])));
+            }));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("newest model"));
+
+        Assert.False(result.IsError);
+        Assert.Contains("\"model\":\"sensenova-u1.7-lite\"", payload);
+        Assert.Equal("sensenova-u1.7-lite", Structured(result).GetProperty("model").GetString());
+        Assert.Equal(2, calls.Count);
+        Assert.Equal("/v1/models", calls[0].Path);
+        Assert.Equal($"Bearer {FakeKey}", calls[0].Auth);
+        Assert.Equal("/v1/images/generations", calls[1].Path);
+    }
+
+    [Fact]
+    public async Task EditImage_FetchesModelsAndUsesLatestImageModel()
     {
         string? payload = null;
-        using var client = new HttpClient(new MockHandler(async (req, ct) =>
-        {
-            payload = await req.Content!.ReadAsStringAsync(ct);
-            return OkJson(B64Response(PngBytes));
-        }));
+        using var client = new HttpClient(new MockHandler(
+            async (req, ct) =>
+            {
+                payload = await req.Content!.ReadAsStringAsync(ct);
+                return OkJson(B64Response(PngBytes));
+            },
+            _ => OkJson(ModelsJson(
+                ("sensenova-u1.5-lite", ["image"]),
+                ("sensenova-u1.8-lite", ["image"])))));
 
         var result = await RunWithMock(client, () =>
-            ImageTools.GenerateImage("red apple", model: "sensenova-u1.5-fast"));
+            ImageTools.EditImage("edit", image: "https://u.test/in.png"));
 
         Assert.False(result.IsError);
-        Assert.Contains("\"model\":\"sensenova-u1.5-fast\"", payload);
+        Assert.Contains("\"model\":\"sensenova-u1.8-lite\"", payload);
     }
 
-    [Theory]
-    [InlineData("fast", "sensenova-u1.5-fast")]
-    [InlineData("FAST", "sensenova-u1.5-fast")]
-    [InlineData("lite", "sensenova-u1.5-lite")]
-    [InlineData("sensenova-u1.5-lite", "sensenova-u1.5-lite")]
-    public async Task GenerateImage_ModelAliasesAreAccepted(string asked, string expected)
+    [Fact]
+    public async Task GenerateImage_IgnoresNonImageModelsWhenChoosingLatest()
     {
         string? payload = null;
-        using var client = new HttpClient(new MockHandler(async (req, ct) =>
-        {
-            payload = await req.Content!.ReadAsStringAsync(ct);
-            return OkJson(B64Response(PngBytes));
-        }));
+        using var client = new HttpClient(new MockHandler(
+            async (req, ct) =>
+            {
+                payload = await req.Content!.ReadAsStringAsync(ct);
+                return OkJson(B64Response(PngBytes));
+            },
+            _ => OkJson(ModelsJson(
+                ("sensenova-u9.9-lite", ["text"]),
+                ("sensenova-u1.5-lite", ["image"]),
+                ("sensenova-u1.6-lite", ["image"])))));
 
-        var result = await RunWithMock(client, () => ImageTools.GenerateImage("x", model: asked));
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("x"));
 
         Assert.False(result.IsError);
-        Assert.Contains($"\"model\":\"{expected}\"", payload);
+        Assert.Contains("\"model\":\"sensenova-u1.6-lite\"", payload);
     }
 
     [Fact]
-    public async Task GenerateImage_UnknownModelReturnsError()
+    public async Task GenerateImage_SameLatestVersionPrefersLiteByDefault()
     {
-        using var client = new HttpClient(new MockHandler(_ => throw new InvalidOperationException("must not call")));
+        string? payload = null;
+        using var client = new HttpClient(new MockHandler(
+            async (req, ct) =>
+            {
+                payload = await req.Content!.ReadAsStringAsync(ct);
+                return OkJson(B64Response(PngBytes));
+            },
+            _ => OkJson(ModelsJson(
+                ("sensenova-u1.6-fast", ["image"]),
+                ("sensenova-u1.6-lite", ["image"])))));
 
-        var result = await RunWithMock(client, () => ImageTools.GenerateImage("x", model: "dall-e-3"));
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("x"));
+
+        Assert.False(result.IsError);
+        Assert.Contains("\"model\":\"sensenova-u1.6-lite\"", payload);
+    }
+
+    [Fact]
+    public async Task GenerateImage_DetectsImageModelsByIdWhenModalitiesMissing()
+    {
+        string? payload = null;
+        using var client = new HttpClient(new MockHandler(
+            async (req, ct) =>
+            {
+                payload = await req.Content!.ReadAsStringAsync(ct);
+                return OkJson(B64Response(PngBytes));
+            },
+            _ => OkJson(
+                "{\"data\":[{\"id\":\"sensenova-6.8-flash-lite\"}," +
+                "{\"id\":\"sensenova-u1.5-lite\"}," +
+                "{\"id\":\"sensenova-u1.6-lite\"}," +
+                "{\"id\":\"deepseek-v4-flash\"}]}")));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("x"));
+
+        Assert.False(result.IsError);
+        Assert.Contains("\"model\":\"sensenova-u1.6-lite\"", payload);
+    }
+
+    [Fact]
+    public async Task GenerateImage_ModelListErrorReturnsErrorAndSkipsImageEndpoint()
+    {
+        var imageCalled = false;
+        using var client = new HttpClient(new MockHandler(
+            _ =>
+            {
+                imageCalled = true;
+                throw new InvalidOperationException("must not call image endpoint");
+            },
+            _ => new HttpResponseMessage(HttpStatusCode.Unauthorized)
+            {
+                Content = new StringContent(GenError(401, "Forbidden")),
+            }));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("test"));
 
         Assert.True(result.IsError);
-        Assert.Contains("Unknown model", TextOf(result));
+        Assert.False(imageCalled);
+        Assert.Contains("401", TextOf(result));
+        Assert.Contains("listing models", TextOf(result));
     }
 
     [Fact]
-    public async Task EditImage_DefaultModelUsesLite()
+    public async Task GenerateImage_InvalidModelListJsonReturnsError()
+    {
+        using var client = new HttpClient(new MockHandler(
+            _ => throw new InvalidOperationException("must not call"),
+            _ => OkJson("not json")));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("test"));
+
+        Assert.True(result.IsError);
+        Assert.Contains("Invalid JSON in the SenseNova model list response", TextOf(result));
+    }
+
+    [Fact]
+    public async Task GenerateImage_ModelListWithoutImageModelsReturnsError()
+    {
+        using var client = new HttpClient(new MockHandler(
+            _ => throw new InvalidOperationException("must not call"),
+            _ => OkJson(ModelsJson(
+                ("sensenova-6.8-flash-lite", ["text"]),
+                ("deepseek-v4-flash", ["text"])))));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("test"));
+
+        Assert.True(result.IsError);
+        Assert.Contains("does not contain any image generation model", TextOf(result));
+    }
+
+    [Fact]
+    public async Task GenerateImage_ModelListUsesCustomBaseUrl()
+    {
+        Environment.SetEnvironmentVariable("SENSENOVA_IMAGE_MCP_BASE_URL", "https://custom.test/v1");
+        Uri? modelsUri = null;
+        using var client = new HttpClient(new MockHandler(
+            _ => OkJson(B64Response(PngBytes)),
+            req =>
+            {
+                modelsUri = req.RequestUri;
+                return OkJson(DefaultModelsJson);
+            }));
+
+        var result = await RunWithMock(client, () => ImageTools.GenerateImage("x"));
+
+        Assert.False(result.IsError);
+        Assert.Equal("https://custom.test/v1/models", modelsUri!.ToString());
+    }
+
+    [Fact]
+    public async Task EditImage_UsesLatestImageModelFromModelList()
     {
         string? payload = null;
         using var client = new HttpClient(new MockHandler(async (req, ct) =>
@@ -249,24 +445,7 @@ public class ImageToolsTests : IDisposable
             ImageTools.EditImage("mountains", image: "https://u.test/in.png"));
 
         Assert.False(result.IsError);
-        Assert.Contains("\"model\":\"sensenova-u1.5-lite\"", payload);
-    }
-
-    [Fact]
-    public async Task EditImage_FastModelUsesFastModel()
-    {
-        string? payload = null;
-        using var client = new HttpClient(new MockHandler(async (req, ct) =>
-        {
-            payload = await req.Content!.ReadAsStringAsync(ct);
-            return OkJson(B64Response(PngBytes));
-        }));
-
-        var result = await RunWithMock(client, () =>
-            ImageTools.EditImage("mountains", image: "https://u.test/in.png", model: "fast"));
-
-        Assert.False(result.IsError);
-        Assert.Contains("\"model\":\"sensenova-u1.5-fast\"", payload);
+        Assert.Contains("\"model\":\"sensenova-u1.6-lite\"", payload);
     }
 
     // ── payload fields ─────────────────────────────────────────────────
@@ -287,7 +466,7 @@ public class ImageToolsTests : IDisposable
 
         Assert.False(result.IsError);
         var body = captured[0];
-        Assert.Contains("\"model\":\"sensenova-u1.5-lite\"", body);
+        Assert.Contains("\"model\":\"sensenova-u1.6-lite\"", body);
         Assert.Contains("\"prompt\":\"a sunset over the ocean\"", body);
         Assert.Contains("\"size\":\"1920x1088\"", body);
         Assert.Contains("\"n\":2", body);
@@ -313,7 +492,7 @@ public class ImageToolsTests : IDisposable
 
         Assert.False(result.IsError);
         var body = captured[0];
-        Assert.Contains("\"model\":\"sensenova-u1.5-lite\"", body);
+        Assert.Contains("\"model\":\"sensenova-u1.6-lite\"", body);
         Assert.Contains("\"prompt\":\"make it greyscale\"", body);
         Assert.Contains("\"images\":[{\"image_url\":\"https://u.test/input.jpg\"}]", body);
         Assert.Contains("\"size\":\"1024x1024\"", body);
@@ -461,7 +640,7 @@ public class ImageToolsTests : IDisposable
             return Task.FromResult(OkJson(B64Response(bytes)));
         }));
 
-        var target = Path.Combine(_tempDir, "hero.png");
+        var target = Path.Combine(TempDir, "hero.png");
 
         var first = await RunWithMock(client, () => ImageTools.GenerateImage("first", path: target));
         Assert.False(first.IsError);
@@ -470,7 +649,7 @@ public class ImageToolsTests : IDisposable
 
         var second = await RunWithMock(client, () => ImageTools.GenerateImage("second", path: target));
         Assert.False(second.IsError);
-        var secondPath = Path.Combine(_tempDir, "hero-1.png");
+        var secondPath = Path.Combine(TempDir, "hero-1.png");
         Assert.Equal(OtherPngBytes, File.ReadAllBytes(secondPath));
         Assert.Equal(PngBytes, File.ReadAllBytes(target));
         Assert.Contains(secondPath, TextOf(second));
@@ -481,13 +660,13 @@ public class ImageToolsTests : IDisposable
     {
         using var client = new HttpClient(new MockHandler(_ => OkJson(B64Response(PngBytes, n: 2))));
 
-        var target = Path.Combine(_tempDir, "hero.png");
+        var target = Path.Combine(TempDir, "hero.png");
         var result = await RunWithMock(client, () =>
             ImageTools.GenerateImage("two", n: 2, path: target));
 
         Assert.False(result.IsError);
-        Assert.True(File.Exists(Path.Combine(_tempDir, "hero-1.png")));
-        Assert.True(File.Exists(Path.Combine(_tempDir, "hero-2.png")));
+        Assert.True(File.Exists(Path.Combine(TempDir, "hero-1.png")));
+        Assert.True(File.Exists(Path.Combine(TempDir, "hero-2.png")));
         Assert.False(File.Exists(target));
     }
 
@@ -496,7 +675,7 @@ public class ImageToolsTests : IDisposable
     {
         using var client = new HttpClient(new MockHandler(_ => OkJson(B64Response(PngBytes))));
 
-        var folder = Path.Combine(_tempDir, "art");
+        var folder = Path.Combine(TempDir, "art");
         var result = await RunWithMock(client, () =>
             ImageTools.GenerateImage("one", path: folder + Path.DirectorySeparatorChar));
 
@@ -511,7 +690,7 @@ public class ImageToolsTests : IDisposable
     {
         using var client = new HttpClient(new MockHandler(_ => OkJson(B64Response(PngBytes))));
 
-        var target = Path.Combine(_tempDir, "nested", "edited.png");
+        var target = Path.Combine(TempDir, "nested", "edited.png");
         var result = await RunWithMock(client, () =>
             ImageTools.EditImage("edit", image: "https://u.test/in.png", path: target));
 

@@ -20,12 +20,6 @@ namespace SensenovaImageMcp.Tools;
 [McpServerToolType]
 public class ImageTools
 {
-    /// <summary>Model used by default (slower, higher quality).</summary>
-    public const string DefaultModel = "sensenova-u1.5-lite";
-
-    /// <summary>Model used when the faster, lower quality model is requested.</summary>
-    public const string FastModel = "sensenova-u1.5-fast";
-
     private const string DefaultBaseUrl = "https://token.sensenova.cn/v1";
 
     /// <summary>Environment variable that provides the SenseNova API key.</summary>
@@ -38,6 +32,14 @@ public class ImageTools
     public const int MaxInlineBytes = 5 * 1024 * 1024;
 
     private static readonly Regex SizePattern = new(@"^(\d+)[xX](\d+)$", RegexOptions.Compiled);
+
+    private static readonly Regex ImageModelIdPattern = new(
+        @"^sensenova-(?:u\d|image)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ImageModelVersionPattern = new(
+        @"^sensenova-u(?<version>\d+(?:\.\d+)*)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly ConcurrentDictionary<string, ImageJob> Jobs = new();
 
@@ -99,9 +101,6 @@ public class ImageTools
         "prompt: subject, style, composition, colours, any text to render exactly.")]
     public static async Task<CallToolResult> GenerateImage(
         [Description("Detailed text description of the image to generate.")] string prompt,
-        [Description("Image model to use: 'sensenova-u1.5-lite' (higher quality, default) or " +
-            "'sensenova-u1.5-fast' (faster). Aliases 'lite' and 'fast' are also accepted.")]
-        string model = DefaultModel,
         [Description("Dimensions of the generated image as WIDTHxHEIGHT (e.g. '1024x1024'), or " +
             "'2K'/'4K'. Width and height must be multiples of 32 between 512 and 4096, with an " +
             "aspect ratio of at most 3:1.")]
@@ -119,10 +118,10 @@ public class ImageTools
         try
         {
             var normalizedPrompt = RequirePrompt(prompt);
-            var normalizedModel = NormalizeModel(model);
             var normalizedSize = NormalizeSize(size, allowAuto: false);
             ValidateCount(n);
             var resolvedPath = ResolveSavePath(path);
+            var normalizedModel = await ResolveLatestImageModelAsync(cancellationToken);
 
             var payload = new JsonObject
             {
@@ -179,9 +178,6 @@ public class ImageTools
         [Description("One or more input images to edit, combine or draw from: http(s) URLs or base64 " +
             "data URIs (data:image/png;base64,...).")]
         string[]? images = null,
-        [Description("Image model to use: 'sensenova-u1.5-lite' (higher quality, default) or " +
-            "'sensenova-u1.5-fast' (faster). Aliases 'lite' and 'fast' are also accepted.")]
-        string model = DefaultModel,
         [Description("Output dimensions as WIDTHxHEIGHT (e.g. '1024x1024'), '2K'/'4K', or 'auto' to " +
             "keep the model's default. Width and height must be multiples of 32 between 512 and 4096, " +
             "with an aspect ratio of at most 3:1.")]
@@ -199,11 +195,11 @@ public class ImageTools
         try
         {
             var normalizedPrompt = RequirePrompt(prompt);
-            var normalizedModel = NormalizeModel(model);
             var normalizedSize = NormalizeSize(size, allowAuto: true);
             ValidateCount(n);
             var refs = CollectReferenceImages(image, images);
             var resolvedPath = ResolveSavePath(path);
+            var normalizedModel = await ResolveLatestImageModelAsync(cancellationToken);
 
             var imageArray = new JsonArray();
             foreach (var reference in refs)
@@ -527,10 +523,9 @@ public class ImageTools
 
     // ── SenseNova API ──────────────────────────────────────────────────
 
-    private static async Task<IReadOnlyList<GeneratedImage>> CallSenseNovaAsync(
-        string endpoint,
-        JsonObject payload,
-        CancellationToken cancellationToken)
+    internal sealed record SenseNovaModel(string Id, IReadOnlyList<string>? OutputModalities);
+
+    private static string GetApiKey()
     {
         var apiKey = Environment.GetEnvironmentVariable(ApiKeyEnvVar);
         if (string.IsNullOrWhiteSpace(apiKey))
@@ -538,14 +533,176 @@ public class ImageTools
             throw new InvalidOperationException(
                 $"The environment variable {ApiKeyEnvVar} is not set. Provide a SenseNova API key.");
         }
+        return apiKey.Trim();
+    }
 
+    private static string GetBaseUrl()
+    {
         var baseUrl = Environment.GetEnvironmentVariable("SENSENOVA_IMAGE_MCP_BASE_URL");
-        if (string.IsNullOrWhiteSpace(baseUrl))
+        return string.IsNullOrWhiteSpace(baseUrl)
+            ? DefaultBaseUrl
+            : baseUrl.Trim().TrimEnd('/');
+    }
+
+    internal static List<SenseNovaModel> ParseModelList(string body)
+    {
+        using var doc = JsonDocument.Parse(body);
+        var root = doc.RootElement;
+        var models = new List<SenseNovaModel>();
+
+        JsonElement data;
+        if (root.ValueKind == JsonValueKind.Array)
         {
-            baseUrl = DefaultBaseUrl;
+            data = root;
+        }
+        else if (root.ValueKind == JsonValueKind.Object &&
+                 root.TryGetProperty("data", out var dataElement) &&
+                 dataElement.ValueKind == JsonValueKind.Array)
+        {
+            data = dataElement;
+        }
+        else
+        {
+            return models;
         }
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl.TrimEnd('/')}{endpoint}");
+        foreach (var item in data.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            var id = TryGetString(item, "id");
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                continue;
+            }
+
+            List<string>? modalities = null;
+            if (item.TryGetProperty("output_modalities", out var output) &&
+                output.ValueKind == JsonValueKind.Array)
+            {
+                modalities = output.EnumerateArray()
+                    .Where(e => e.ValueKind == JsonValueKind.String)
+                    .Select(e => e.GetString()!)
+                    .Where(s => !string.IsNullOrWhiteSpace(s))
+                    .ToList();
+            }
+
+            models.Add(new SenseNovaModel(id.Trim(), modalities));
+        }
+
+        return models;
+    }
+
+    internal static bool IsImageModel(SenseNovaModel model)
+    {
+        if (model.OutputModalities is { Count: > 0 })
+        {
+            return model.OutputModalities.Any(m =>
+                m.Equals("image", StringComparison.OrdinalIgnoreCase));
+        }
+        return ImageModelIdPattern.IsMatch(model.Id);
+    }
+
+    internal static string SelectLatestImageModel(IReadOnlyList<SenseNovaModel> models)
+    {
+        var imageModels = models.Where(IsImageModel).ToList();
+        if (imageModels.Count == 0)
+        {
+            throw new InvalidOperationException(
+                "The SenseNova model list does not contain any image generation model.");
+        }
+
+        var latestVersion = imageModels.Max(m => ParseImageModelVersion(m.Id));
+        var latest = imageModels
+            .Where(m => ParseImageModelVersion(m.Id) == latestVersion)
+            .ToList();
+
+        return (latest.FirstOrDefault(m => HasTier(m.Id, "lite")) ??
+                latest.FirstOrDefault(m => !HasTier(m.Id, "fast")) ??
+                latest[0]).Id;
+    }
+
+    private static Version ParseImageModelVersion(string id)
+    {
+        var match = ImageModelVersionPattern.Match(id);
+        if (!match.Success)
+        {
+            return new Version(0, 0, 0);
+        }
+
+        var parts = match.Groups["version"].Value
+            .Split('.', StringSplitOptions.RemoveEmptyEntries)
+            .Select(part => int.TryParse(part, out var value) ? value : 0)
+            .Take(3)
+            .ToList();
+        while (parts.Count < 3)
+        {
+            parts.Add(0);
+        }
+        return new Version(parts[0], parts[1], parts[2]);
+    }
+
+    private static bool HasTier(string id, string tier) =>
+        id.Split('-').Any(part => part.Equals(tier, StringComparison.OrdinalIgnoreCase));
+
+    private static async Task<string> ResolveLatestImageModelAsync(CancellationToken cancellationToken)
+    {
+        var models = await FetchModelsAsync(GetApiKey(), GetBaseUrl(), cancellationToken);
+        return SelectLatestImageModel(models);
+    }
+
+    private static async Task<IReadOnlyList<SenseNovaModel>> FetchModelsAsync(
+        string apiKey,
+        string baseUrl,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/models");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+
+        HttpResponseMessage response;
+        try
+        {
+            response = await HttpClient.SendAsync(request, cancellationToken);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw new InvalidOperationException($"Failed to reach the SenseNova API: {ex.Message}", ex);
+        }
+
+        using (response)
+        {
+            var body = await response.Content.ReadAsStringAsync(cancellationToken);
+            if (!response.IsSuccessStatusCode)
+            {
+                throw new InvalidOperationException(
+                    $"SenseNova API returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}) " +
+                    $"while listing models: {Truncate(body, 1000)}");
+            }
+
+            try
+            {
+                return ParseModelList(body);
+            }
+            catch (JsonException ex)
+            {
+                throw new InvalidOperationException(
+                    $"Invalid JSON in the SenseNova model list response: {ex.Message}", ex);
+            }
+        }
+    }
+
+    private static async Task<IReadOnlyList<GeneratedImage>> CallSenseNovaAsync(
+        string endpoint,
+        JsonObject payload,
+        CancellationToken cancellationToken)
+    {
+        var apiKey = GetApiKey();
+        var baseUrl = GetBaseUrl();
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}{endpoint}");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
         request.Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
 
@@ -728,19 +885,6 @@ public class ImageTools
             throw new ArgumentException("prompt is required and cannot be empty.");
         }
         return prompt.Trim();
-    }
-
-    internal static string NormalizeModel(string? model)
-    {
-        var value = string.IsNullOrWhiteSpace(model) ? DefaultModel : model.Trim().ToLowerInvariant();
-        return value switch
-        {
-            "lite" or "default" or "sensenova-u1.5-lite" => DefaultModel,
-            "fast" or "sensenova-u1.5-fast" => FastModel,
-            _ => throw new ArgumentException(
-                $"Unknown model '{model}'. Use '{DefaultModel}' (higher quality, default) or " +
-                $"'{FastModel}' (faster)."),
-        };
     }
 
     private static void ValidateCount(int n)

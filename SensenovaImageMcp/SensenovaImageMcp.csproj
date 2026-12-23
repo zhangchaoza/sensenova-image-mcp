@@ -22,7 +22,7 @@
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageId>SensenovaImageMcp</PackageId>
     <PackageTags>AI; MCP; server; stdio; sensenova; image</PackageTags>
-    <Description>An MCP server exposing SenseNova U1.5 image generation and editing tools.</Description>
+    <Description>An MCP server exposing SenseNova U1.6 image generation and editing tools.</Description>
   </PropertyGroup>
 
   <!-- Include additional files for browsing the MCP server. -->
