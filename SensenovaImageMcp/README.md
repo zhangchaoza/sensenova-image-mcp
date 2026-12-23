@@ -6,10 +6,11 @@ An MCP server (C#/.NET) that exposes SenseTime **SenseNova** image models throug
 - `edit-image` — edit or combine one or more existing images (URL or base64 data URI) from a text instruction.
 - `generation-result` — wait for and retrieve an image that `generate-image` or `edit-image` reported as still running.
 
-Both image tools take a `model` parameter: `sensenova-u1.5-lite` (higher quality, default) or
-`sensenova-u1.5-fast` (faster). Results are returned inline as MCP image content (up to 5 MB per
-image), optionally saved to a file or folder of your choice, and include the temporary image URL
-when the API returns one (URLs are valid for 24 hours).
+Neither image tool takes a `model` parameter. Before each image call the server reads
+`GET /v1/models` and automatically picks the latest image generation model, preferring a `lite`
+variant when available. Results are returned inline as MCP image content (up to 5 MB per image),
+optionally saved to a file or folder of your choice, and include the temporary image URL when the
+API returns one (URLs are valid for 24 hours).
 
 If the API does not finish within about 20 seconds, the call returns a job id instead of blocking.
 Call `generation-result` with that id (repeatedly, if needed) to get the finished image; the job
@@ -52,7 +53,6 @@ Generates images from a text description.
 | Parameter      | Type   | Default     | Notes |
 |----------------|--------|-------------|-------|
 | `prompt`       | string | (required)  | Detailed text description of the image. |
-| `model`        | string | `sensenova-u1.5-lite` | `sensenova-u1.5-lite` (higher quality) or `sensenova-u1.5-fast` (faster). Aliases `lite` and `fast` are accepted. |
 | `size`         | string | `1024x1024` | `WIDTHxHEIGHT` (e.g. `1024x1024`, `2752x1536`), `2K` or `4K`. Width and height are multiples of 32 between 512 and 4096, max ratio 3:1. |
 | `n`            | int    | `1`         | Number of images to generate, from 1 to 4. |
 | `watermark`    | bool   | `false`     | Whether to add a watermark. |
@@ -68,7 +68,6 @@ Edits or combines one or more existing images from a text instruction.
 | `prompt`       | string   | (required)  | Instruction describing how to change the image(s). |
 | `image`        | string   | (none)      | A single input image: an `https`/`http` URL or a base64 data URI (`data:image/png;base64,...`). |
 | `images`       | string[] | (none)      | One or more input images (URLs or data URIs) to edit, combine or draw from. Pass either `image`, `images`, or both; at least one is required. |
-| `model`        | string   | `sensenova-u1.5-lite` | `sensenova-u1.5-lite` or `sensenova-u1.5-fast`. |
 | `size`         | string   | `auto`      | `WIDTHxHEIGHT`, `2K`, `4K` or `auto` (keep the model's default). Same limits as `generate-image`. |
 | `n`            | int      | `1`         | Number of images to produce, from 1 to 4. |
 | `watermark`    | bool     | `false`     | Whether to add a watermark. |
@@ -127,7 +126,10 @@ For both VS Code and Visual Studio, the configuration file uses the following se
 
 ## Running Tests
 
-The project includes xUnit tests that verify the image generation and editing logic without requiring a live API connection:
+The project includes xUnit tests that verify the image generation and editing logic against a mock
+transport, plus a live MCP test that talks to the server over stdio using the
+`SENSENOVA_TOKENPLAN_KEY` environment variable (skipped when that variable is not set):
+Test images are written under `temp/` in the repository root and are left there after the tests finish.
 
 ```bash
 # Run all tests
@@ -135,6 +137,9 @@ dotnet test sensenova-image-mcp.slnx
 
 # Run specific test class
 dotnet test --filter "FullyQualifiedName~ImageToolsTests"
+
+# Run only the live MCP stdio test (requires SENSENOVA_TOKENPLAN_KEY)
+dotnet test sensenova-image-mcp.slnx --filter "Category=Live"
 ```
 
 ## More information

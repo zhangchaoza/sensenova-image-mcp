@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
-  "description": "MCP server exposing SenseNova (SenseNova U1.5 Lite / U1.5 Fast) image generation, image editing and async job result retrieval tools.",
+  "description": "MCP server exposing the latest SenseNova image model for image generation, image editing and async job result retrieval tools.",
   "name": "io.github.zhangchao/sensenova-image-mcp",
   "version": "0.1.0-beta",
   "packages": [
